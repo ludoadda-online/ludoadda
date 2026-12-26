@@ -1,0 +1,75 @@
+# Ludo Adda at https://ludoadda.online
+# The game itself lives in ludoadda-online/racinggame (the ludo/ folder). This repository only publishes
+# that folder at the root of the domain, so ludoadda.online opens the game and ludoadda.online/admin/ the
+# admin panel. It looks for a newer game every 10 minutes (and on a manual run), and publishes it.
+name: Publish Ludo Adda
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/10 * * * *'
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.s.outputs.sha }}
+      go: ${{ steps.s.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: s
+        name: Is the game newer than what is published?
+        run: |
+          sha=$(git ls-remote https://github.com/ludoadda-online/racinggame refs/heads/main | cut -f1)
+          last=$(cat published.txt 2>/dev/null || true)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ -n "$sha" ] && { [ "$sha" != "$last" ] || [ "$GITHUB_EVENT_NAME" != "schedule" ]; }; then echo "go=1" >> "$GITHUB_OUTPUT"; fi
+          echo "game $sha, published $last"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.go == '1'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the ludo folder of the game at that commit
+        run: |
+          git init -q /tmp/game && cd /tmp/game
+          git remote add origin https://github.com/ludoadda-online/racinggame
+          git fetch -q --depth 1 origin "${{ needs.check.outputs.sha }}"
+          git checkout -q FETCH_HEAD
+          mkdir -p "$GITHUB_WORKSPACE/_site"
+          rsync -a --exclude android-app --exclude backend --exclude test --exclude README.md --exclude package.json ludo/ "$GITHUB_WORKSPACE/_site/"
+          echo ludoadda.online > "$GITHUB_WORKSPACE/_site/CNAME"
+          touch "$GITHUB_WORKSPACE/_site/.nojekyll"
+          test -f "$GITHUB_WORKSPACE/_site/index.html" && test -f "$GITHUB_WORKSPACE/_site/admin/index.html"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Remember what was published
+        run: |
+          echo "${{ needs.check.outputs.sha }}" > published.txt
+          if ! git diff --quiet -- published.txt 2>/dev/null || ! git ls-files --error-unmatch published.txt >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add published.txt
+            git commit -q -m "Published game commit ${{ needs.check.outputs.sha }} [skip ci]"
+            git push -q
+          fi
